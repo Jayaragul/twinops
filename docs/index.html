@@ -1106,11 +1106,13 @@ function importRoutingRows(rows){
     const cell = key => (row[idx[key]] ?? '').trim();
     if(row.slice(header.length).some(value=>value.trim())) uploadError(label+' has cells beyond the headers.');
     const name = idx.name==null ? 'Row '+(i+1) : cell('name');
-    const type = idx.type==null ? inferType(row,idx) : titleCase(cell('type'));
-    if(!name || !['Machine','Buffer','Source','Sink'].includes(type)) uploadError(label+' needs a station name and a supported type in the mapped columns.');
     const qty = cell('quantity'), capacity = cell('capacity'), duration = cell('cycle_time');
     const whole = value => /^\d+(?:\.0+)?$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value)>0;
     if(qty && (!whole(qty) || Number(qty)>20)) uploadError(label+' has a count outside 1–20.');
+    const count = qty ? Number(qty) : 1;
+    const type = idx.type==null ? inferType(name,count,capacity,duration) : titleCase(cell('type'));
+    if(!name || !['Machine','Buffer','Source','Sink'].includes(type)) uploadError(label+' needs a station name and a supported type in the mapped columns.');
+    if(count>1 && type!=='Machine') uploadError(label+' has a count above 1, which is only supported for machines.');
     if(capacity && !whole(capacity)) uploadError(label+' has an invalid buffer capacity.');
     let time;
     if(duration){
@@ -1120,7 +1122,7 @@ function importRoutingRows(rows){
         uploadError(label+' needs a duration in seconds or with a unit, such as 45s.');
       }
     }
-    return {name,type,qty:qty ? Number(qty) : 1,capacity:capacity ? Number(capacity) : undefined,time,target:cell('connects_to')};
+    return {name,type,qty:count,capacity:capacity ? Number(capacity) : undefined,time,target:cell('connects_to')};
   });
 
   const explicit = specs.some(spec=>spec.target);
@@ -1164,12 +1166,12 @@ function importRoutingRows(rows){
   const ignored = header.filter((label,i)=>label.trim() && !recognized.includes(i));
   toast('Imported — drag anything to rearrange, or press Play.'+(ignored.length ? ' Ignored columns: '+ignored.join(', ')+'.' : ''));
 }
-function inferType(r, idx){
-  const nameStr = (r[idx.name] ?? '').toLowerCase();
-  if(/source|intake|arrival|raw/.test(nameStr)) return 'Source';
-  if(/sink|shipping|output|dispatch|done|finished/.test(nameStr)) return 'Sink';
-  if(idx.capacity!=null && r[idx.capacity] && !(idx.cycle_time!=null && r[idx.cycle_time])) return 'Buffer';
-  return 'Machine';
+function inferType(name, count, capacity, duration){
+  if(count>1) return 'Machine';
+  const label = name.toLowerCase().replace(/\s+/g,' ');
+  if(/^(?:source|intake|arrivals?|raw(?: materials?)?)$/.test(label)) return 'Source';
+  if(/^(?:sink|shipping|output|dispatch|done|finished(?: goods)?)$/.test(label)) return 'Sink';
+  return capacity && !duration ? 'Buffer' : 'Machine';
 }
 
 /* =================================== auto layout =================================== */

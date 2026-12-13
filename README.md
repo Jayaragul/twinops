@@ -101,6 +101,13 @@ connects stations in row order. Put any Source first and any Sink last in
 that mode. Connect buffers through a machine, or use `Next` to specify a
 supported route.
 
+Use `Type` to specify a station explicitly. Without it, endpoint names match
+whole labels such as `Source`, `Raw Material`, `Sink`, or `Finished Goods`,
+ignoring case and extra spaces. A row with capacity and no duration otherwise
+becomes a buffer. `Quantity` or `Count` is a whole number from 1 to 20 and
+defaults to 1 when blank. A count above 1 implies a machine when `Type`
+is omitted and is valid only for machines.
+
 XLSX reads the first worksheet through row 500 and column 64 and accepts up
 to 4,096 characters per cell. Use text, plain numbers in seconds, or durations
 such as `45s`. Formulas, merged cells and date or time formats are unsupported.
