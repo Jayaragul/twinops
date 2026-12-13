@@ -94,11 +94,17 @@ Welding,Machine,1,90s,,Finished
 Finished,Sink,1,,,
 ```
 
-For XLSX, put headers on the first nonempty row and use text or plain numbers.
-Use seconds or explicit units such as `45s`, rather than Excel time cells.
-Formulas, merged cells and date or time formats are unsupported. The upload
-limits are 2 MB, 500 rows including headers, and 64 columns. On browsers
-without XLSX decompression support, use CSV.
+Both formats use the first nonempty row as headers and accept only one header
+for each routing field. The file limit is 2 MiB. CSV accepts up to 500 nonempty
+rows including headers. If `Next` is omitted or blank in every row, the importer
+connects stations in row order. Put any Source first and any Sink last in
+that mode. Connect buffers through a machine, or use `Next` to specify a
+supported route.
+
+XLSX reads the first worksheet through row 500 and column 64 and accepts up
+to 4,096 characters per cell. Use text, plain numbers in seconds, or durations
+such as `45s`. Formulas, merged cells and date or time formats are unsupported.
+Use CSV on browsers without XLSX decompression support.
 
 **Drag it.** Pull pieces from the palette onto the grid and draw lines between them.
 If you connect two machines directly, TwinOps quietly inserts the buffer the maths

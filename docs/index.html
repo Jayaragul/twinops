@@ -942,9 +942,13 @@ function openWorkbookZip(bytes){
   };
 }
 
-const workbookText = element => childrenNamed(element,'t').concat(
+function boundedWorkbookValue(value){
+  if(value.length>MAX_CELL_CHARS) uploadError('An XLSX cell is too long.');
+  return value;
+}
+const workbookText = element => boundedWorkbookValue(childrenNamed(element,'t').concat(
   childrenNamed(element,'r').map(r=>childNamed(r,'t')).filter(Boolean)
-).map(t=>t.textContent).join('');
+).map(t=>t.textContent).join(''));
 
 function workbookPart(rel, base=''){
   const target = rel?.getAttribute('Target');
@@ -976,6 +980,15 @@ async function readFirstWorksheet(bytes){
 
   const shared = byType(links,'sharedStrings');
   const strings = shared ? childrenNamed(await xml(workbookPart(shared,workbookPath)),'si') : [];
+  const decodedStrings = new Map();
+  function sharedString(raw){
+    const index = decimalIndex(raw);
+    if(!decodedStrings.has(index)){
+      if(!strings[index]) uploadError('Missing XLSX shared string.');
+      decodedStrings.set(index,workbookText(strings[index]));
+    }
+    return decodedStrings.get(index);
+  }
   const styles = byType(links,'styles');
   const styleSheet = styles ? await xml(workbookPart(styles,workbookPath)) : null;
   const stylesOf = name => childrenNamed(childNamed(styleSheet,name),'xf');
@@ -1012,13 +1025,9 @@ async function readFirstWorksheet(bytes){
       const kind = cell.getAttribute('t') || 'n';
       let value;
       if(kind==='inlineStr') value=workbookText(childNamed(cell,'is'));
-      else if(kind==='s'){
-        const entry = strings[decimalIndex(raw)];
-        if(!entry) uploadError('Missing XLSX shared string.');
-        value=workbookText(entry);
-      } else if(kind==='n') value=numericCell(cell,raw);
+      else if(kind==='s') value=sharedString(raw);
+      else if(kind==='n') value=numericCell(cell,boundedWorkbookValue(raw));
       else uploadError('Use only text and plain numbers in the first worksheet.');
-      if(value.length>MAX_CELL_CHARS) uploadError('An XLSX cell is too long.');
       values[i]=value;
     }
     if(values.some(value=>value.trim())) rows.push(Array.from(values,value=>value ?? ''));
@@ -1033,7 +1042,6 @@ function parseCsv(text){
   const rows = [];
   let row=[], field='', inQuotes=false, afterQuote=false;
   function pushField(){
-    if(row.length>=MAX_IMPORT_COLUMNS || field.length>MAX_CELL_CHARS) uploadError('CSV column or cell limit exceeded.');
     row.push(field);
     field=''; afterQuote=false;
   }
@@ -1096,7 +1104,7 @@ function importRoutingRows(rows){
   const specs = rows.slice(1).map((row,i)=>{
     const label = 'Data row '+(i+1);
     const cell = key => (row[idx[key]] ?? '').trim();
-    if(row.length>header.length) uploadError(label+' has cells beyond the headers.');
+    if(row.slice(header.length).some(value=>value.trim())) uploadError(label+' has cells beyond the headers.');
     const name = idx.name==null ? 'Row '+(i+1) : cell('name');
     const type = idx.type==null ? inferType(row,idx) : titleCase(cell('type'));
     if(!name || !['Machine','Buffer','Source','Sink'].includes(type)) uploadError(label+' needs a station name and a supported type in the mapped columns.');
@@ -1115,45 +1123,40 @@ function importRoutingRows(rows){
     return {name,type,qty:qty ? Number(qty) : 1,capacity:capacity ? Number(capacity) : undefined,time,target:cell('connects_to')};
   });
 
-  if(specs.some(spec=>spec.target)){
-    const names = new Map();
-    for(const spec of specs){
+  const explicit = specs.some(spec=>spec.target);
+  const names = new Map();
+  if(explicit){
+    specs.forEach((spec,i)=>{
       const key = spec.name.toLowerCase();
       if(names.has(key)) uploadError('Duplicate station name: '+spec.name+'.');
-      names.set(key,spec);
-    }
-    for(const spec of specs){
-      if(!spec.target) continue;
-      const target = names.get(spec.target.toLowerCase());
-      if(!target) uploadError('Unknown Next station: '+spec.target+'.');
-      if(target===spec || spec.type==='Sink' || target.type==='Source' || (spec.type==='Buffer' && target.type==='Buffer')){
-        uploadError('Unsupported connection from '+spec.name+' to '+spec.target+'.');
-      }
-    }
-
-    const baseX=140, baseY=canvasCenterY();
-    const createdByName = new Map();
-    specs.forEach((spec,i)=>{
-      const n = addNode(spec.type,baseX+i*190,baseY,{
-        name:spec.name,count:spec.qty,cycleTime:spec.time,interval:spec.time,capacity:spec.capacity,
-      });
-      createdByName.set(spec.name.toLowerCase(),n);
+      names.set(key,i);
     });
-    for(const spec of specs){
-      if(!spec.target) continue;
-      const from = createdByName.get(spec.name.toLowerCase()), to = createdByName.get(spec.target.toLowerCase());
-      if(from.type!=='Buffer' && to.type!=='Buffer'){
-        const mid = addNode('Buffer',(from.x+to.x)/2,(from.y+to.y)/2,{auto:true,capacity:20});
-        addEdge(from.id,mid.id); addEdge(mid.id,to.id);
-      } else {
-        addEdge(from.id,to.id);
-      }
+  }
+
+  const links = [];
+  specs.forEach((spec,i)=>{
+    if(explicit ? !spec.target : i===specs.length-1) return;
+    const j = explicit ? names.get(spec.target.toLowerCase()) : i+1;
+    if(j==null) uploadError('Unknown Next station: '+spec.target+'.');
+    const target = specs[j];
+    if(i===j || spec.type==='Sink' || target.type==='Source' || (spec.type==='Buffer' && target.type==='Buffer')){
+      uploadError('Unsupported connection from '+spec.name+' to '+target.name+'.');
     }
-  } else {
-    const stages = specs.map(spec=>spec.type==='Buffer'
-      ? {kind:'buffer',name:spec.name,capacity:spec.capacity ?? 20}
-      : {kind:'group',name:spec.name,qty:spec.qty,cycleTime:spec.time ?? 45});
-    buildFromStages(stages,140,canvasCenterY());
+    links.push([i,j]);
+  });
+
+  const baseX=140, baseY=canvasCenterY();
+  const created = specs.map((spec,i)=>addNode(spec.type,baseX+i*190,baseY,{
+    name:spec.name,count:spec.qty,cycleTime:spec.time,interval:spec.time,capacity:spec.capacity,
+  }));
+  for(const [i,j] of links){
+    const from=created[i], to=created[j];
+    if(from.type!=='Buffer' && to.type!=='Buffer'){
+      const mid = addNode('Buffer',(from.x+to.x)/2,(from.y+to.y)/2,{auto:true,capacity:20});
+      addEdge(from.id,mid.id); addEdge(mid.id,to.id);
+    } else {
+      addEdge(from.id,to.id);
+    }
   }
   autoComplete();
   layoutGraph();
