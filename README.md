@@ -81,7 +81,7 @@ group — the way a real floor is laid out.
 **Save to my shelf**. It stays in your browser and is one click away next time, so
 you're never retyping "Oven, 8 minutes" again.
 
-**Upload it.** Any CSV with recognisable column names. It accepts synonyms
+**Upload it.** Use CSV or the first worksheet of an XLSX with recognisable column names. It accepts synonyms
 (`machine`/`station`/`name`, `duration`/`cycle_time`/`time`, `holds`/`capacity`),
 so your existing spreadsheet probably already works:
 
@@ -93,6 +93,25 @@ Staging,Buffer,1,,40,Welding
 Welding,Machine,1,90s,,Finished
 Finished,Sink,1,,,
 ```
+
+Both formats use the first nonempty row as headers and accept only one header
+for each routing field. The file limit is 2 MiB. CSV accepts up to 500 nonempty
+rows including headers. If `Next` is omitted or blank in every row, the importer
+connects stations in row order. Put any Source first and any Sink last in
+that mode. Connect buffers through a machine, or use `Next` to specify a
+supported route.
+
+Use `Type` to specify a station explicitly. Without it, endpoint names match
+whole labels such as `Source`, `Raw Material`, `Sink`, or `Finished Goods`,
+ignoring case and extra spaces. A row with capacity and no duration otherwise
+becomes a buffer. `Quantity` or `Count` is a whole number from 1 to 20 and
+defaults to 1 when blank. A count above 1 implies a machine when `Type`
+is omitted and is valid only for machines.
+
+XLSX reads the first worksheet through row 500 and column 64 and accepts up
+to 4,096 characters per cell. Use text, plain numbers in seconds, or durations
+such as `45s`. Formulas, merged cells and date or time formats are unsupported.
+Use CSV on browsers without XLSX decompression support.
 
 **Drag it.** Pull pieces from the palette onto the grid and draw lines between them.
 If you connect two machines directly, TwinOps quietly inserts the buffer the maths
@@ -254,7 +273,6 @@ are scoped deliberately small.
   time — tool changes, die swaps, cleaning. Entirely missing here.
 - **Batch processing.** Ovens, curing racks and plating tanks process 50 units at once,
   not one at a time.
-- **Excel import** (`.xlsx`) alongside the existing CSV path.
 - **Share a layout by URL** — encode the model in the fragment so a link reproduces it.
 - **Cost modelling.** Throughput is only half the argument; managers ask about money.
 
