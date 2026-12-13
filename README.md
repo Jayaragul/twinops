@@ -81,7 +81,7 @@ group — the way a real floor is laid out.
 **Save to my shelf**. It stays in your browser and is one click away next time, so
 you're never retyping "Oven, 8 minutes" again.
 
-**Upload it.** Any CSV with recognisable column names. It accepts synonyms
+**Upload it.** Use CSV or the first worksheet of an XLSX with recognisable column names. It accepts synonyms
 (`machine`/`station`/`name`, `duration`/`cycle_time`/`time`, `holds`/`capacity`),
 so your existing spreadsheet probably already works:
 
@@ -93,6 +93,12 @@ Staging,Buffer,1,,40,Welding
 Welding,Machine,1,90s,,Finished
 Finished,Sink,1,,,
 ```
+
+For XLSX, put headers on the first nonempty row and use text or plain numbers.
+Use seconds or explicit units such as `45s`, rather than Excel time cells.
+Formulas, merged cells and date or time formats are unsupported. The upload
+limits are 2 MB, 500 rows including headers, and 64 columns. On browsers
+without XLSX decompression support, use CSV.
 
 **Drag it.** Pull pieces from the palette onto the grid and draw lines between them.
 If you connect two machines directly, TwinOps quietly inserts the buffer the maths
@@ -254,7 +260,6 @@ are scoped deliberately small.
   time — tool changes, die swaps, cleaning. Entirely missing here.
 - **Batch processing.** Ovens, curing racks and plating tanks process 50 units at once,
   not one at a time.
-- **Excel import** (`.xlsx`) alongside the existing CSV path.
 - **Share a layout by URL** — encode the model in the fragment so a link reproduces it.
 - **Cost modelling.** Throughput is only half the argument; managers ask about money.
 

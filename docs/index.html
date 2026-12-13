@@ -210,7 +210,7 @@ svg#canvas{width:100%;height:100%;display:block;cursor:default;touch-action:none
       <input type="text" id="quickstart" placeholder='Try: &quot;3 machines, a buffer for 50 items, an inspection station&quot;'>
       <button class="btn primary" id="quickstartBtn">Build it</button>
       <button class="btn" id="csvBtn">Upload spreadsheet</button>
-      <input type="file" id="csvFile" accept=".csv" hidden>
+      <input type="file" id="csvFile" accept=".csv,.xlsx" hidden>
       <button class="btn ghost" id="undoBtn" title="Undo (Ctrl+Z)">&#8630; Undo</button>
       <button class="btn ghost" id="clearBtn">Clear canvas</button>
       <div class="spacer"></div>
@@ -863,25 +863,207 @@ function runQuickStart(){
   toast('Built it — drag anything to rearrange, or press Play.');
 }
 
+/* --- Spreadsheet upload --- */
+
+const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
+const MAX_IMPORT_ROWS = 500;
+const MAX_IMPORT_COLUMNS = 64;
+const MAX_CELL_CHARS = 4096;
+
+function uploadError(message){ throw new Error(message); }
+const childrenNamed = (parent, name) => Array.from(parent?.children || []).filter(n=>n.localName===name);
+const childNamed = (parent, name) => childrenNamed(parent, name)[0];
+const decimalIndex = value => /^\d+$/.test(value ?? '') ? Number(value) : -1;
+
+function openWorkbookZip(bytes){
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const u16 = i=>view.getUint16(i, true), u32 = i=>view.getUint32(i, true);
+  let tail = bytes.length-22;
+  const earliest = Math.max(0, tail-65535);
+  while(tail>=earliest && (u32(tail)!==0x06054b50 || tail+22+u16(tail+20)!==bytes.length)) tail--;
+  if(tail<earliest || u16(tail+4)!==0 || u16(tail+6)!==0) uploadError('Expected a single-volume XLSX archive.');
+  const count = u16(tail+10), start = u32(tail+16);
+  if(count>1000 || u16(tail+8)!==count || start+u32(tail+12)!==tail) uploadError('Invalid or unsupported XLSX directory.');
+  const entries = new Map(), decode = new TextDecoder('utf-8', {fatal:true});
+  let pos = start, expanded = 0;
+  for(let i=0;i<count;i++){
+    if(pos+46>tail || u32(pos)!==0x02014b50) uploadError('Invalid XLSX directory entry.');
+    const nameEnd = pos+46+u16(pos+28);
+    const next = nameEnd+u16(pos+30)+u16(pos+32);
+    if(next>tail || u16(pos+34)!==0) uploadError('Invalid XLSX directory entry.');
+    const name = decode.decode(bytes.subarray(pos+46, nameEnd));
+    if(entries.has(name)) uploadError('Duplicate XLSX archive entry.');
+    entries.set(name, {flags:u16(pos+8), method:u16(pos+10), crc:u32(pos+16), packed:u32(pos+20), size:u32(pos+24), offset:u32(pos+42)});
+    pos=next;
+  }
+  if(pos!==tail) uploadError('Invalid XLSX directory length.');
+
+  return async function xml(name){
+    const e = entries.get(name);
+    if(!e) uploadError('Missing XLSX part: '+name);
+    expanded += e.size;
+    if(e.size>MAX_UPLOAD_BYTES || expanded>3*MAX_UPLOAD_BYTES) uploadError('XLSX content is too large.');
+    if(e.flags&1 || ![0,8].includes(e.method)) uploadError('Unsupported XLSX compression or encryption.');
+    const i = e.offset;
+    if(i+30>start || u32(i)!==0x04034b50 || u16(i+6)!==e.flags || u16(i+8)!==e.method) uploadError('Invalid XLSX part header.');
+    const data = i+30+u16(i+26)+u16(i+28);
+    if(data+e.packed>start || decode.decode(bytes.subarray(i+30,i+30+u16(i+26)))!==name) uploadError('Invalid XLSX part bounds.');
+    const packed = bytes.subarray(data,data+e.packed);
+    let plain=packed;
+    if(e.method===8){
+      let inflate;
+      try { inflate=new DecompressionStream('deflate-raw'); }
+      catch { uploadError('This browser cannot unpack XLSX. Use CSV instead.'); }
+      const reader = new Blob([packed]).stream().pipeThrough(inflate).getReader();
+      plain = new Uint8Array(e.size);
+      let written=0;
+      try{
+        for(;;){
+          const {value,done}=await reader.read();
+          if(done) break;
+          if(written+value.length>plain.length) uploadError('XLSX part exceeds its declared size.');
+          plain.set(value, written); written+=value.length;
+        }
+      } finally { await reader.cancel().catch(()=>{}); }
+      if(written!==plain.length) uploadError('XLSX part has the wrong size.');
+    }
+    if(plain.length!==e.size) uploadError('XLSX part has the wrong size.');
+    let crc=-1;
+    for(const byte of plain){
+      crc ^= byte;
+      for(let bit=0;bit<8;bit++) crc=(crc>>>1) ^ (crc&1 ? 0xedb88320 : 0);
+    }
+    if((~crc>>>0)!==e.crc) uploadError('XLSX part failed its checksum.');
+    const raw = decode.decode(plain);
+    if(/<!DOCTYPE|<!ENTITY/i.test(raw)) uploadError('Unsupported XLSX XML declaration.');
+    const doc = new DOMParser().parseFromString(raw,'application/xml');
+    if(doc.querySelector('parsererror')) uploadError('Invalid XLSX XML.');
+    return doc.documentElement;
+  };
+}
+
+const workbookText = element => childrenNamed(element,'t').concat(
+  childrenNamed(element,'r').map(r=>childNamed(r,'t')).filter(Boolean)
+).map(t=>t.textContent).join('');
+
+function workbookPart(rel, base=''){
+  const target = rel?.getAttribute('Target');
+  if(!target || /^[a-z][a-z0-9+.-]*:|^[\\/]{2}/i.test(target) || rel.getAttribute('TargetMode')==='External'){
+    uploadError('Expected a local XLSX relationship.');
+  }
+  const url = new URL(target, 'https://workbook.invalid/'+base);
+  if(url.origin!=='https://workbook.invalid' || url.search || url.hash || url.pathname==='/') uploadError('Invalid XLSX part path.');
+  return decodeURIComponent(url.pathname.slice(1));
+}
+
+async function readFirstWorksheet(bytes){
+  const xml = openWorkbookZip(bytes);
+  const rels = async name => childrenNamed(await xml(name),'Relationship');
+  const byType = (list, type) => list.find(r=>r.getAttribute('Type')?.endsWith('/'+type));
+  const workbookPath = workbookPart(byType(await rels('_rels/.rels'),'officeDocument'));
+  const workbook = await xml(workbookPath);
+  if(workbook.localName!=='workbook') uploadError('Invalid XLSX workbook.');
+  const links = await rels(workbookPath.replace(/[^/]+$/,part=>'_rels/'+part+'.rels'));
+  const first = childNamed(childNamed(workbook,'sheets'),'sheet');
+  const relNs = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const link = links.find(r=>r.getAttribute('Id')===first?.getAttributeNS(relNs,'id'));
+  if(!link?.getAttribute('Type')?.endsWith('/worksheet')) uploadError('Expected the first sheet to be a worksheet.');
+  const sheet = await xml(workbookPart(link,workbookPath));
+  if(sheet.localName!=='worksheet') uploadError('Invalid XLSX worksheet.');
+  const sheetData = childNamed(sheet,'sheetData');
+  if(!sheetData) uploadError('Missing XLSX worksheet data.');
+  if(childNamed(sheet,'mergeCells')) uploadError('Merged cells are not supported in routing sheets.');
+
+  const shared = byType(links,'sharedStrings');
+  const strings = shared ? childrenNamed(await xml(workbookPart(shared,workbookPath)),'si') : [];
+  const styles = byType(links,'styles');
+  const styleSheet = styles ? await xml(workbookPart(styles,workbookPath)) : null;
+  const stylesOf = name => childrenNamed(childNamed(styleSheet,name),'xf');
+  const formats = stylesOf('cellXfs'), baseFormats = stylesOf('cellStyleXfs');
+  const plainNumber = Array.from({length:5},(_,i)=>String(i));
+  function numericCell(cell, value){
+    if(!value) return '';
+    const index = decimalIndex(cell.getAttribute('s') ?? '0');
+    const style = formats[index];
+    const base = style?.hasAttribute('xfId') ? baseFormats[decimalIndex(style.getAttribute('xfId'))] : null;
+    if((formats.length ? !style : index!==0)
+      || (style && !plainNumber.includes(style.getAttribute('numFmtId')))
+      || (style?.hasAttribute('xfId') && (!base || !plainNumber.includes(base.getAttribute('numFmtId'))))){
+      uploadError('Use plain numbers or text such as 45s for durations. Styled numbers and Excel times are not supported.');
+    }
+    if(!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value) || !Number.isFinite(Number(value))) uploadError('Invalid XLSX number.');
+    return value;
+  }
+
+  const rows = [];
+  let lastRow=0;
+  for(const row of childrenNamed(sheetData,'row')){
+    const rowNumber = decimalIndex(row.getAttribute('r'));
+    if(rowNumber<=lastRow || rowNumber>MAX_IMPORT_ROWS) uploadError('XLSX rows are invalid or exceed '+MAX_IMPORT_ROWS+'.');
+    lastRow=rowNumber;
+    const values=[];
+    for(const cell of childrenNamed(row,'c')){
+      const ref = /^([A-Z]{1,3})(\d+)$/.exec(cell.getAttribute('r') || '');
+      if(!ref || Number(ref[2])!==rowNumber) uploadError('Invalid XLSX cell reference.');
+      const i = Array.from(ref[1]).reduce((index,c)=>index*26+c.charCodeAt(0)-64,0)-1;
+      if(i>=MAX_IMPORT_COLUMNS || i in values) uploadError('XLSX columns are duplicated or exceed '+MAX_IMPORT_COLUMNS+'.');
+      if(childNamed(cell,'f')) uploadError('Remove formulas from the first worksheet before importing.');
+      const raw = childNamed(cell,'v')?.textContent ?? '';
+      const kind = cell.getAttribute('t') || 'n';
+      let value;
+      if(kind==='inlineStr') value=workbookText(childNamed(cell,'is'));
+      else if(kind==='s'){
+        const entry = strings[decimalIndex(raw)];
+        if(!entry) uploadError('Missing XLSX shared string.');
+        value=workbookText(entry);
+      } else if(kind==='n') value=numericCell(cell,raw);
+      else uploadError('Use only text and plain numbers in the first worksheet.');
+      if(value.length>MAX_CELL_CHARS) uploadError('An XLSX cell is too long.');
+      values[i]=value;
+    }
+    if(values.some(value=>value.trim())) rows.push(Array.from(values,value=>value ?? ''));
+  }
+  return rows;
+}
+
+
 /* --- CSV --- */
 
 function parseCsv(text){
   const rows = [];
-  let row=[], field='', inQuotes=false;
+  let row=[], field='', inQuotes=false, afterQuote=false;
+  function pushField(){
+    if(row.length>=MAX_IMPORT_COLUMNS || field.length>MAX_CELL_CHARS) uploadError('CSV column or cell limit exceeded.');
+    row.push(field);
+    field=''; afterQuote=false;
+  }
+  function pushRow(){
+    pushField();
+    if(row.some(c=>c.trim())){
+      if(rows.length>=MAX_IMPORT_ROWS) uploadError('Too many CSV rows.');
+      rows.push(row);
+    }
+    row=[];
+  }
   for(let i=0;i<text.length;i++){
     const c=text[i];
     if(inQuotes){
-      if(c==='"'){ if(text[i+1]==='"'){ field+='"'; i++; } else inQuotes=false; }
+      if(c==='"'){ if(text[i+1]==='"'){ field+='"'; i++; } else { inQuotes=false; afterQuote=true; } }
       else field+=c;
     } else {
-      if(c==='"') inQuotes=true;
-      else if(c===','){ row.push(field); field=''; }
-      else if(c==='\n'||c==='\r'){ if(c==='\r'&&text[i+1]==='\n') i++; row.push(field); rows.push(row); row=[]; field=''; }
-      else field+=c;
+      if(c==='"'){
+        if(field.trim() || afterQuote) uploadError('Invalid CSV quoting.');
+        field=''; inQuotes=true;
+      }
+      else if(c===',') pushField();
+      else if(c==='\n'||c==='\r'){ if(c==='\r'&&text[i+1]==='\n') i++; pushRow(); }
+      else if(!afterQuote) field+=c;
+      else if(c!==' ' && c!=='	') uploadError('Invalid CSV quoting.');
     }
   }
-  if(field.length||row.length){ row.push(field); rows.push(row); }
-  return rows.filter(r=>r.some(c=>c.trim()!==''));
+  if(inQuotes) uploadError('A CSV quote is not closed.');
+  if(field.length||row.length) pushRow();
+  return rows;
 }
 
 const HEADER_SYN = {
@@ -895,71 +1077,92 @@ function mapHeaders(headerRow){
   for(const canon in HEADER_SYN){
     for(const syn of HEADER_SYN[canon]){
       const i = norm.indexOf(syn);
-      if(i>=0){ idx[canon]=i; break; }
+      if(i>=0){
+        if(idx[canon]!=null || norm.lastIndexOf(syn)!==i) uploadError('Duplicate routing column: '+canon+'.');
+        idx[canon]=i;
+      }
     }
   }
   return idx;
 }
 
-function importCsvText(text){
-  const rows = parseCsv(text);
-  if(rows.length<2){ toast('That spreadsheet looks empty.'); return; }
-  const idx = mapHeaders(rows[0]);
-  const dataRows = rows.slice(1);
-  const hasExplicitEdges = idx.connects_to!=null && dataRows.some(r=>(r[idx.connects_to]||'').trim());
+function importCsvText(text){ importRoutingRows(parseCsv(text)); }
 
-  if(hasExplicitEdges){
-    const baseX=140, baseY=canvasCenterY();
-    const createdByName = {};
-    dataRows.forEach((r,i)=>{
-      const name = idx.name!=null ? r[idx.name].trim() : `Row ${i+1}`;
-      let type = idx.type!=null ? titleCase(r[idx.type].trim()) : inferType(r, idx);
-      const qty = idx.quantity!=null ? (parseInt(r[idx.quantity],10)||1) : 1;
-      const timeVal = idx.cycle_time!=null && r[idx.cycle_time] ? parseDuration(r[idx.cycle_time]) : undefined;
-      // a quantity column becomes a count on one card, not N cards
-      const n = addNode(type, baseX+i*190, baseY, {
-        name,
-        count: type==='Machine' ? qty : undefined,
-        cycleTime: type==='Machine' ? timeVal : undefined,
-        interval: type==='Source' ? timeVal : undefined,
-        capacity: idx.capacity!=null && r[idx.capacity] ? parseInt(r[idx.capacity],10) : undefined,
-      });
-      createdByName[name.toLowerCase()] = [n];
-    });
-    dataRows.forEach((r,i)=>{
-      const name = idx.name!=null ? r[idx.name].trim() : `Row ${i+1}`;
-      const target = idx.connects_to!=null ? r[idx.connects_to].trim() : '';
-      if(!target) return;
-      const fromNodes = createdByName[name.toLowerCase()] || [];
-      const toNodes = createdByName[target.toLowerCase()] || [];
-      if(!fromNodes.length || !toNodes.length) return;
-      // parallel instances from a quantity>1 row share ONE buffer on this leg,
-      // not one auto-buffer per pair -- one shared intake, not N independent ones
-      if(fromNodes[0].type!=='Buffer' && toNodes[0].type!=='Buffer'){
-        const mid = addNode('Buffer', (fromNodes[0].x+toNodes[0].x)/2, (fromNodes[0].y+toNodes[0].y)/2, {auto:true, capacity:20});
-        fromNodes.forEach(f=>addEdge(f.id, mid.id));
-        toNodes.forEach(t=>addEdge(mid.id, t.id));
-      } else {
-        fromNodes.forEach(f=>toNodes.forEach(t=>addEdge(f.id, t.id)));
+function importRoutingRows(rows){
+  if(rows.length<2) uploadError('That spreadsheet looks empty.');
+  const header = rows[0], idx = mapHeaders(header);
+  const recognized = Object.values(idx);
+  if(!recognized.length) uploadError('No routing columns found. Try Station, Type, Duration, Capacity or Next.');
+  const specs = rows.slice(1).map((row,i)=>{
+    const label = 'Data row '+(i+1);
+    const cell = key => (row[idx[key]] ?? '').trim();
+    if(row.length>header.length) uploadError(label+' has cells beyond the headers.');
+    const name = idx.name==null ? 'Row '+(i+1) : cell('name');
+    const type = idx.type==null ? inferType(row,idx) : titleCase(cell('type'));
+    if(!name || !['Machine','Buffer','Source','Sink'].includes(type)) uploadError(label+' needs a station name and a supported type in the mapped columns.');
+    const qty = cell('quantity'), capacity = cell('capacity'), duration = cell('cycle_time');
+    const whole = value => /^\d+(?:\.0+)?$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value)>0;
+    if(qty && (!whole(qty) || Number(qty)>20)) uploadError(label+' has a count outside 1–20.');
+    if(capacity && !whole(capacity)) uploadError(label+' has an invalid buffer capacity.');
+    let time;
+    if(duration){
+      const unit = /^(?:\d+(?:\.\d+)?|\.\d+)\s*([a-z]*)$/i.exec(duration)?.[1];
+      time = parseDuration(duration);
+      if(unit===undefined || (unit && !Object.hasOwn(UNIT,unit.toLowerCase())) || !Number.isFinite(time) || time<=0){
+        uploadError(label+' needs a duration in seconds or with a unit, such as 45s.');
       }
+    }
+    return {name,type,qty:qty ? Number(qty) : 1,capacity:capacity ? Number(capacity) : undefined,time,target:cell('connects_to')};
+  });
+
+  if(specs.some(spec=>spec.target)){
+    const names = new Map();
+    for(const spec of specs){
+      const key = spec.name.toLowerCase();
+      if(names.has(key)) uploadError('Duplicate station name: '+spec.name+'.');
+      names.set(key,spec);
+    }
+    for(const spec of specs){
+      if(!spec.target) continue;
+      const target = names.get(spec.target.toLowerCase());
+      if(!target) uploadError('Unknown Next station: '+spec.target+'.');
+      if(target===spec || spec.type==='Sink' || target.type==='Source' || (spec.type==='Buffer' && target.type==='Buffer')){
+        uploadError('Unsupported connection from '+spec.name+' to '+spec.target+'.');
+      }
+    }
+
+    const baseX=140, baseY=canvasCenterY();
+    const createdByName = new Map();
+    specs.forEach((spec,i)=>{
+      const n = addNode(spec.type,baseX+i*190,baseY,{
+        name:spec.name,count:spec.qty,cycleTime:spec.time,interval:spec.time,capacity:spec.capacity,
+      });
+      createdByName.set(spec.name.toLowerCase(),n);
     });
+    for(const spec of specs){
+      if(!spec.target) continue;
+      const from = createdByName.get(spec.name.toLowerCase()), to = createdByName.get(spec.target.toLowerCase());
+      if(from.type!=='Buffer' && to.type!=='Buffer'){
+        const mid = addNode('Buffer',(from.x+to.x)/2,(from.y+to.y)/2,{auto:true,capacity:20});
+        addEdge(from.id,mid.id); addEdge(mid.id,to.id);
+      } else {
+        addEdge(from.id,to.id);
+      }
+    }
   } else {
-    const stages = dataRows.map((r,i)=>{
-      const name = idx.name!=null ? r[idx.name].trim() : `Row ${i+1}`;
-      const type = idx.type!=null ? titleCase(r[idx.type].trim()) : inferType(r, idx);
-      const qty = idx.quantity!=null ? (parseInt(r[idx.quantity],10)||1) : 1;
-      if(type==='Buffer') return {kind:'buffer', name, capacity: idx.capacity!=null && r[idx.capacity] ? parseInt(r[idx.capacity],10) : 20};
-      return {kind:'group', name, qty, cycleTime: idx.cycle_time!=null && r[idx.cycle_time] ? parseDuration(r[idx.cycle_time]) : 45};
-    });
-    buildFromStages(stages, 140, canvasCenterY());
+    const stages = specs.map(spec=>spec.type==='Buffer'
+      ? {kind:'buffer',name:spec.name,capacity:spec.capacity ?? 20}
+      : {kind:'group',name:spec.name,qty:spec.qty,cycleTime:spec.time ?? 45});
+    buildFromStages(stages,140,canvasCenterY());
   }
   autoComplete();
   layoutGraph();
   render();
-  toast('Imported — drag anything to rearrange, or press Play.');
+  const ignored = header.filter((label,i)=>label.trim() && !recognized.includes(i));
+  toast('Imported — drag anything to rearrange, or press Play.'+(ignored.length ? ' Ignored columns: '+ignored.join(', ')+'.' : ''));
 }
 function inferType(r, idx){
-  const nameStr = (idx.name!=null ? r[idx.name] : '').toLowerCase();
+  const nameStr = (r[idx.name] ?? '').toLowerCase();
   if(/source|intake|arrival|raw/.test(nameStr)) return 'Source';
   if(/sink|shipping|output|dispatch|done|finished/.test(nameStr)) return 'Sink';
   if(idx.capacity!=null && r[idx.capacity] && !(idx.cycle_time!=null && r[idx.cycle_time])) return 'Buffer';
@@ -1629,12 +1832,22 @@ document.getElementById('undoBtn').disabled = true;
 document.getElementById('quickstartBtn').addEventListener('click', runQuickStart);
 document.getElementById('quickstart').addEventListener('keydown', e=>{ if(e.key==='Enter') runQuickStart(); });
 document.getElementById('csvBtn').addEventListener('click', ()=>document.getElementById('csvFile').click());
-document.getElementById('csvFile').addEventListener('change', e=>{
-  const file=e.target.files[0]; if(!file) return;
-  const reader = new FileReader();
-  reader.onload = ()=>importCsvText(reader.result);
-  reader.readAsText(file);
-  e.target.value='';
+document.getElementById('csvFile').addEventListener('change', async e=>{
+  const input=e.target, file=input.files[0]; if(!file) return;
+  input.value='';
+  const button=document.getElementById('csvBtn');
+  input.disabled=button.disabled=true;
+  try{
+    if(file.size>MAX_UPLOAD_BYTES) uploadError('Use a spreadsheet of 2 MB or less.');
+    const name=file.name.toLowerCase();
+    if(name.endsWith('.xlsx')) importRoutingRows(await readFirstWorksheet(new Uint8Array(await file.arrayBuffer())));
+    else if(name.endsWith('.csv')) importCsvText(await file.text());
+    else uploadError('Choose a CSV or XLSX file.');
+  } catch(error){
+    toast('Could not import: '+error.message);
+  } finally {
+    input.disabled=button.disabled=false;
+  }
 });
 document.getElementById('clearBtn').addEventListener('click', ()=>{
   if(graph.nodes.length) snapshot();
